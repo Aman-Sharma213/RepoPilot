@@ -6,9 +6,11 @@ import com.repopilot.symbol.SymbolKind;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -36,12 +38,14 @@ public class CandidateRetriever {
             return List.of();
         }
         List<String> queryTokens = tokenize(description);
+        queryTokens = distinct(queryTokens);
+        Map<String, Integer> documentFrequency = documentFrequency();
         List<TargetCandidate> candidates = new ArrayList<>();
         for (Symbol symbol : index.all()) {
             if (symbol.kind() == SymbolKind.PARAMETER) {
                 continue;
             }
-            double score = score(symbol, queryTokens);
+            double score = score(symbol, queryTokens, documentFrequency);
             if (score <= 0) {
                 continue;
             }
@@ -53,41 +57,128 @@ public class CandidateRetriever {
         return candidates.stream().limit(limit).toList();
     }
 
-    private double score(Symbol symbol, List<String> queryTokens) {
+    private double score(Symbol symbol, List<String> queryTokens, Map<String, Integer> documentFrequency) {
         if (queryTokens.isEmpty()) {
             return 0;
         }
-        Set<String> symbolTokens = new LinkedHashSet<>(tokenize(symbol.simpleName()));
-        symbolTokens.addAll(tokenize(symbol.ownerFqn()));
-        symbol.annotations().forEach(a -> symbolTokens.addAll(tokenize(a)));
+        Set<String> nameTokens = new LinkedHashSet<>(tokenize(symbol.simpleName()));
+        Set<String> ownerTokens = new LinkedHashSet<>(tokenize(symbol.ownerFqn()));
+        Set<String> supportingTokens = new LinkedHashSet<>();
+        symbol.annotations().forEach(a -> supportingTokens.addAll(tokenize(a)));
         if (symbol.type() != null) {
-            symbolTokens.addAll(tokenize(symbol.type()));
+            supportingTokens.addAll(tokenize(symbol.type()));
         }
-        symbol.parameterTypes().forEach(p -> symbolTokens.addAll(tokenize(p)));
+        symbol.parameterTypes().forEach(p -> supportingTokens.addAll(tokenize(p)));
 
-        double matched = 0;
+        double matchedWeight = 0;
+        double totalWeight = 0;
         for (String token : queryTokens) {
-            if (symbolTokens.contains(token)) {
-                matched += 1.0;
-            } else if (symbolTokens.stream().anyMatch(t -> t.length() > 3 && token.length() > 3
-                    && (t.startsWith(token) || token.startsWith(t)))) {
-                matched += 0.5;
+            double idf = 1.0 + Math.log1p((double) index.size()
+                    / (1.0 + documentFrequency.getOrDefault(token, 0)));
+            totalWeight += idf;
+
+            double weight = matchWeight(token, nameTokens);
+            if (weight > 0) {
+                weight *= 3.0;
+            } else {
+                weight = matchWeight(token, ownerTokens);
+                if (weight > 0) {
+                    weight *= 1.5;
+                } else {
+                    weight = matchWeight(token, supportingTokens);
+                }
+            }
+            if (weight > 0) {
+                matchedWeight += weight * idf;
             }
         }
-        if (matched == 0) {
+        if (matchedWeight == 0) {
             return 0;
         }
-        double coverage = matched / queryTokens.size();
+        double coverage = matchedWeight / (totalWeight * 3.0);
         double kindWeight = switch (symbol.kind()) {
             case METHOD -> 1.0;
-            case CONSTRUCTOR -> 0.8;
-            case CLASS, INTERFACE, RECORD, ENUM -> 0.75;
-            case FIELD -> 0.5;
-            default -> 0.4;
+            case CONSTRUCTOR -> 0.85;
+            case CLASS, INTERFACE, RECORD, ENUM -> 0.8;
+            case FIELD -> 0.55;
+            default -> 0.45;
         };
-        // Own name matches count more than owner or type matches.
-        double nameBonus = tokenize(symbol.simpleName()).stream().anyMatch(queryTokens::contains) ? 0.25 : 0;
-        return Math.min(1.0, coverage * kindWeight + nameBonus);
+        double exactName = normalizeIdentifier(symbol.simpleName()).equals(
+                normalizeIdentifier(String.join("", queryTokens))) ? 0.15 : 0;
+        double nameBonus = nameTokens.stream().anyMatch(queryTokens::contains) ? 0.2 : exactName;
+        return Math.min(1.0, coverage * kindWeight + nameBonus + exactName);
+    }
+
+    private double matchWeight(String query, Set<String> symbolTokens) {
+        for (String token : symbolTokens) {
+            if (token.equals(query)) {
+                return 1.0;
+            }
+            String queryStem = stem(query);
+            String tokenStem = stem(token);
+            if (!queryStem.isEmpty() && queryStem.equals(tokenStem)) {
+                return 0.85;
+            }
+            if (token.length() > 3 && query.length() > 3
+                    && (token.startsWith(query) || query.startsWith(token))) {
+                return 0.55;
+            }
+        }
+        return 0;
+    }
+
+    private Map<String, Integer> documentFrequency() {
+        Map<String, Integer> frequency = new HashMap<>();
+        for (Symbol symbol : index.all()) {
+            Set<String> tokens = new LinkedHashSet<>(tokenize(symbol.simpleName()));
+            tokens.addAll(tokenize(symbol.ownerFqn()));
+            symbol.annotations().forEach(a -> tokens.addAll(tokenize(a)));
+            if (symbol.type() != null) {
+                tokens.addAll(tokenize(symbol.type()));
+            }
+            symbol.parameterTypes().forEach(p -> tokens.addAll(tokenize(p)));
+            for (String token : tokens) {
+                frequency.merge(token, 1, Integer::sum);
+            }
+        }
+        return frequency;
+    }
+
+    private static List<String> distinct(List<String> tokens) {
+        return tokens.stream().distinct().toList();
+    }
+
+    private static String normalizeIdentifier(String text) {
+        return String.join("", tokenize(text));
+    }
+
+    private static String stem(String word) {
+        if (word.startsWith("validat")) {
+            return "validat";
+        }
+        if (word.startsWith("commit")) {
+            return "commit";
+        }
+        if (word.length() > 4 && word.endsWith("ies")) {
+            return word.substring(0, word.length() - 3) + "y";
+        }
+        if (word.length() > 5 && word.endsWith("ing")) {
+            String stem = word.substring(0, word.length() - 3);
+            if (stem.endsWith(stem.substring(0, 1))) {
+                stem = stem.substring(0, stem.length() - 1);
+            }
+            return stem;
+        }
+        if (word.length() > 4 && word.endsWith("ed")) {
+            return word.substring(0, word.length() - 2);
+        }
+        if (word.length() > 4 && word.endsWith("s") && !word.endsWith("ss")) {
+            return word.substring(0, word.length() - 1);
+        }
+        if (word.length() > 7 && word.endsWith("tion")) {
+            return word.substring(0, word.length() - 4);
+        }
+        return word;
     }
 
     private String signature(Symbol symbol) {

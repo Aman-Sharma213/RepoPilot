@@ -45,6 +45,24 @@ class AiTargetResolutionTest {
     }
 
     @Test
+    void retrievalNormalizesPluralsAndInflections() {
+        SymbolIndex inflectionIndex = TestRepo.of()
+                .file("src/a/CommitService.java", """
+                        package a;
+                        class CommitService {
+                          void commitRecords(String records) {}
+                          void sendSummary(String summary) {}
+                        }
+                        """)
+                .symbols();
+        List<TargetCandidate> candidates = new CandidateRetriever(inflectionIndex)
+                .retrieve("commit record failures", 5);
+        assertFalse(candidates.isEmpty());
+        assertTrue(candidates.get(0).symbol().value().contains("commitRecords"),
+                candidates.toString());
+    }
+
+    @Test
     void withoutApiKeyRankingIsDeterministicAndLabelled() {
         TargetResolution resolution = new NlTargetResolver(index, new GroqClient(null, "m", "http://unused", Duration.ofSeconds(1)))
                 .resolve("AuthTokenValidator validate", 0.3);
